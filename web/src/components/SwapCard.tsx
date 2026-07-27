@@ -3,6 +3,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { useAccount } from "wagmi";
 import { getWriteClient, addr } from "@/config/genlayer";
+import { TransactionStatus } from "genlayer-js/types";
 import { CONTRACTS } from "@/config/contracts";
 
 /* ---------- formatting only — no routing math lives in the browser ---------- */
@@ -116,8 +117,9 @@ export default function SwapCard() {
         address: CONTRACTS.aggregator,
         functionName: "parse_swap_intent",
         args: [text],
+        value: 0n,
       });
-      await client.waitForTransactionReceipt({ hash: tx, status: "ACCEPTED" });
+      await client.waitForTransactionReceipt({ hash: tx, status: TransactionStatus.ACCEPTED });
 
       const res = await fetch(`/api/state?fresh=1${address ? `&address=${address}` : ""}`, { cache: "no-store" });
       const data: StateResp = await res.json();
@@ -154,15 +156,15 @@ export default function SwapCard() {
 
       setStatus({ msg: "1/2 · sending tGEN to the pool…", kind: "" });
       const tx1 = await client.writeContract({
-        address: CONTRACTS.tGEN, functionName: "transfer", args: [addr(pool), raw],
+        address: CONTRACTS.tGEN, functionName: "transfer", args: [addr(pool), raw], value: 0n,
       });
-      await client.waitForTransactionReceipt({ hash: tx1, status: "ACCEPTED" });
+      await client.waitForTransactionReceipt({ hash: tx1, status: TransactionStatus.ACCEPTED });
 
       setStatus({ msg: "2/2 · swapping via the chosen route…", kind: "" });
       const tx2 = await client.writeContract({
-        address: pool, functionName: "swap_a_for_b", args: [raw, 0, addr(address)],
+        address: pool, functionName: "swap_a_for_b", args: [raw, 0, addr(address)], value: 0n,
       });
-      await client.waitForTransactionReceipt({ hash: tx2, status: "ACCEPTED" });
+      await client.waitForTransactionReceipt({ hash: tx2, status: TransactionStatus.ACCEPTED });
 
       setStatus({ msg: `Swapped for ${fmt(bestOut)} tUSDC via ${bestLabel ?? "the best pool"}`, kind: "ok" });
       setAmountIn("");
@@ -184,9 +186,9 @@ export default function SwapCard() {
     try {
       const client = getWriteClient(address);
       const tx = await client.writeContract({
-        address: CONTRACTS.faucet, functionName: "claim", args: [symbol],
+        address: CONTRACTS.faucet, functionName: "claim", args: [symbol], value: 0n,
       });
-      await client.waitForTransactionReceipt({ hash: tx, status: "ACCEPTED" });
+      await client.waitForTransactionReceipt({ hash: tx, status: TransactionStatus.ACCEPTED });
       setStatus({ msg: `Claimed 1000 ${symbol}`, kind: "ok" });
       await refresh(true);
       setTimeout(() => { refresh(true); }, 4000);

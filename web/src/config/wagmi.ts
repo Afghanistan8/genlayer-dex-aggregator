@@ -18,10 +18,17 @@ import { injectedWallet, metaMaskWallet } from "@rainbow-me/rainbowkit/wallets";
 import { createConfig, http } from "wagmi";
 import { defineChain } from "viem";
 
+// In the browser this is always same-origin. The server-side value is only a
+// placeholder (this app never makes wagmi RPC calls during SSR), but we keep it
+// correct for production anyway.
+const SSR_ORIGIN =
+  process.env.NEXT_PUBLIC_SITE_URL ||
+  (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : "http://localhost:3000");
+
 const RPC_URL =
   typeof window !== "undefined"
     ? `${window.location.origin}/api/rpc`
-    : "http://localhost:3000/api/rpc";
+    : `${SSR_ORIGIN}/api/rpc`;
 
 export const genlayerStudionet = defineChain({
   id: 61999,

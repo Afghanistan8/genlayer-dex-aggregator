@@ -1,10 +1,11 @@
+export const runtime = "nodejs";
 // Server-side quote route.
 //
 // This is where the route is actually chosen: it calls the DEPLOYED
 // DexAggregator contract's best_pool()/best_quote() on-chain, and also asks
 // each individual pool for its own quote so the UI can show the comparison.
 //
-// Nothing is computed in JavaScript — every number the interface displays for
+// Nothing is computed in JavaScript â€” every number the interface displays for
 // a route comes from an on-chain call. Reads run here (Node) because
 // genlayer-js readContract is unreliable in the browser against studionet.
 
@@ -84,3 +85,4 @@ export async function GET(req: Request) {
   if (errors.length === 0) cache.set(amount, { at: Date.now(), body });
   return Response.json(body);
 }
+

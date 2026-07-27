@@ -1,3 +1,4 @@
+export const runtime = "nodejs";
 // Server-side RPC proxy for GenLayer studionet.
 //
 // Why this exists: the studionet RPC does not send CORS headers, so calling it
@@ -48,3 +49,4 @@ export async function GET() {
     headers: { "content-type": "application/json" },
   });
 }
+

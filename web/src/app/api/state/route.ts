@@ -1,10 +1,11 @@
+export const runtime = "nodejs";
 // Server-side state reader.
 //
 // All reads happen here, in Node, because genlayer-js `readContract` is
 // unreliable in the browser against hosted studionet. This is the same
 // environment the `genlayer call` CLI runs in, which we know works.
 //
-// Address arguments are encoded as CalldataAddress — passing a hex string
+// Address arguments are encoded as CalldataAddress â€” passing a hex string
 // fails with "Missing or invalid parameters / execution failed".
 //
 // A small in-memory cache keeps us under studionet's 500 req/hour limit.
@@ -48,7 +49,7 @@ export async function GET(req: Request) {
   const fresh = params.get("fresh") === "1";
   const key = address ?? "anon";
 
-  // `fresh=1` bypasses the cache — used right after a write so balances
+  // `fresh=1` bypasses the cache â€” used right after a write so balances
   // reflect the new on-chain state instead of a stale snapshot.
   const hit = cache.get(key);
   if (!fresh && hit && Date.now() - hit.at < CACHE_MS) {
@@ -102,3 +103,4 @@ export async function GET(req: Request) {
 
   return Response.json(body);
 }
+
