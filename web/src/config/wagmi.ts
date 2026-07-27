@@ -1,0 +1,53 @@
+// Wagmi + RainbowKit configuration.
+//
+// Two deliberate choices here:
+//
+// 1. NO WalletConnect. RainbowKit's getDefaultConfig always wires up the
+//    WalletConnect connector, which calls the WalletConnect Explorer API and
+//    needs a real projectId from WalletConnect Cloud. Without one those
+//    requests fail and surface as "Failed to fetch" in the console. This app
+//    is used with browser-extension wallets, so we build the connector list
+//    ourselves with injected wallets only — no external service, no error.
+//
+// 2. The chain RPC points at our own same-origin /api/rpc proxy. Wagmi does
+//    background chain polling, and hitting studionet directly from the browser
+//    is blocked by CORS.
+
+import { connectorsForWallets } from "@rainbow-me/rainbowkit";
+import { injectedWallet, metaMaskWallet } from "@rainbow-me/rainbowkit/wallets";
+import { createConfig, http } from "wagmi";
+import { defineChain } from "viem";
+
+const RPC_URL =
+  typeof window !== "undefined"
+    ? `${window.location.origin}/api/rpc`
+    : "http://localhost:3000/api/rpc";
+
+export const genlayerStudionet = defineChain({
+  id: 61999,
+  name: "GenLayer Studionet",
+  nativeCurrency: { name: "GEN", symbol: "GEN", decimals: 18 },
+  rpcUrls: { default: { http: [RPC_URL] } },
+  blockExplorers: {
+    default: {
+      name: "GenLayer Explorer",
+      url: "https://genlayer-explorer.vercel.app",
+    },
+  },
+  testnet: true,
+});
+
+// Injected/extension wallets only — no WalletConnect connector is created,
+// so no WalletConnect network requests are ever made.
+const connectors = connectorsForWallets(
+  [{ groupName: "Installed", wallets: [injectedWallet, metaMaskWallet] }],
+  { appName: "GenLayer DEX Aggregator", projectId: "unused" }
+);
+
+export const wagmiConfig = createConfig({
+  connectors,
+  chains: [genlayerStudionet],
+  transports: { [genlayerStudionet.id]: http(RPC_URL) },
+  ssr: true,
+  pollingInterval: 60_000,
+});

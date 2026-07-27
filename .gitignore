@@ -1,0 +1,25 @@
+﻿node_modules/
+.next/
+out/
+build/
+dist/
+
+.env
+.env*.local
+
+# genlayer keystore — never commit a key
+keystore.json
+*.keystore
+.genlayer/
+
+.vercel
+*.tsbuildinfo
+next-env.d.ts
+
+__pycache__/
+*.py[cod]
+
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
