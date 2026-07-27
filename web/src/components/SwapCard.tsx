@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { useAccount } from "wagmi";
-import { getWriteClient, addr, ensureWalletAuthorized } from "@/config/genlayer";
+import { getWriteClient, addr, ensureWalletAuthorized, type Eip1193Provider } from "@/config/genlayer";
 import { TransactionStatus } from "genlayer-js/types";
 import { CONTRACTS } from "@/config/contracts";
 
@@ -41,7 +41,16 @@ type QuoteResp = {
 };
 
 export default function SwapCard() {
-  const { address, isConnected } = useAccount();
+  const { address, isConnected, connector } = useAccount();
+
+  /** Provider of the wallet the user picked in RainbowKit (EIP-6963). */
+  const activeProvider = async (): Promise<Eip1193Provider | undefined> => {
+    try {
+      return (await connector?.getProvider()) as Eip1193Provider | undefined;
+    } catch {
+      return undefined;
+    }
+  };
 
   const [amountIn, setAmountIn] = useState("");
   const [state, setState] = useState<StateResp | null>(null);
@@ -112,8 +121,9 @@ export default function SwapCard() {
     setParsed(null);
     setStatus({ msg: "Validators are reading your request…", kind: "" });
     try {
-      await ensureWalletAuthorized(address);
-      const client = getWriteClient(address);
+      const provider = await activeProvider();
+      await ensureWalletAuthorized(address, provider);
+      const client = getWriteClient(address, provider);
       const tx = await client.writeContract({
         address: CONTRACTS.aggregator,
         functionName: "parse_swap_intent",
@@ -152,8 +162,9 @@ export default function SwapCard() {
     if (!address || !bestPool || raw <= 0n) return;
     setBusy(true);
     try {
-      await ensureWalletAuthorized(address);
-      const client = getWriteClient(address);
+      const provider = await activeProvider();
+      await ensureWalletAuthorized(address, provider);
+      const client = getWriteClient(address, provider);
       const pool = bestPool as `0x${string}`;
 
       setStatus({ msg: "1/2 · sending tGEN to the pool…", kind: "" });
@@ -186,8 +197,9 @@ export default function SwapCard() {
     setClaiming(symbol);
     setStatus({ msg: `Claiming ${symbol}…`, kind: "" });
     try {
-      await ensureWalletAuthorized(address);
-      const client = getWriteClient(address);
+      const provider = await activeProvider();
+      await ensureWalletAuthorized(address, provider);
+      const client = getWriteClient(address, provider);
       const tx = await client.writeContract({
         address: CONTRACTS.faucet, functionName: "claim", args: [symbol], value: 0n,
       });

@@ -14,7 +14,13 @@
 //    is blocked by CORS.
 
 import { connectorsForWallets } from "@rainbow-me/rainbowkit";
-import { injectedWallet, metaMaskWallet } from "@rainbow-me/rainbowkit/wallets";
+import {
+  injectedWallet,
+  metaMaskWallet,
+  okxWallet,
+  phantomWallet,
+  rabbyWallet,
+} from "@rainbow-me/rainbowkit/wallets";
 import { createConfig, http } from "wagmi";
 import { defineChain } from "viem";
 
@@ -47,7 +53,14 @@ export const genlayerStudionet = defineChain({
 // Injected/extension wallets only — no WalletConnect connector is created,
 // so no WalletConnect network requests are ever made.
 const connectors = connectorsForWallets(
-  [{ groupName: "Installed", wallets: [injectedWallet, metaMaskWallet] }],
+  [
+    {
+      groupName: "Popular",
+      // Extension wallets are detected via EIP-6963 and each exposes its own
+      // provider, so signing follows the wallet the user actually picks.
+      wallets: [metaMaskWallet, okxWallet, phantomWallet, rabbyWallet, injectedWallet],
+    },
+  ],
   { appName: "GenLayer DEX Aggregator", projectId: "unused" }
 );
 
