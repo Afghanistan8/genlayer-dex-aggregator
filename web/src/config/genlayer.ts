@@ -20,6 +20,27 @@ export function addr(hex: string): CalldataAddress {
   return new CalldataAddress(bytes);
 }
 
+/**
+ * genlayer-js signs via the GLOBAL window.ethereum, not via wagmi's connector.
+ * With several wallet extensions installed, the extension that owns
+ * window.ethereum may differ from the one RainbowKit connected — and wallet
+ * authorization is per-origin, so on a fresh domain it rejects signing with
+ * error 4100 ("account has not been authorized"). This asks THAT provider for
+ * access and confirms it holds the address we are about to sign with.
+ */
+export async function ensureWalletAuthorized(address: string): Promise<void> {
+  const eth = (window as unknown as { ethereum?: { request: (a: { method: string }) => Promise<unknown> } }).ethereum;
+  if (!eth) throw new Error("No wallet found in this browser.");
+  const accounts = (await eth.request({ method: "eth_requestAccounts" })) as string[];
+  const ok = accounts?.some((a) => a.toLowerCase() === address.toLowerCase());
+  if (!ok) {
+    throw new Error(
+      `Your default wallet extension is not connected as ${address.slice(0, 6)}…${address.slice(-4)}. ` +
+      "Open the wallet that owns this address and connect it to this site."
+    );
+  }
+}
+
 function proxyEndpoint(): string {
   if (typeof window !== "undefined") return `${window.location.origin}/api/rpc`;
   return "/api/rpc";

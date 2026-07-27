@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { useAccount } from "wagmi";
-import { getWriteClient, addr } from "@/config/genlayer";
+import { getWriteClient, addr, ensureWalletAuthorized } from "@/config/genlayer";
 import { TransactionStatus } from "genlayer-js/types";
 import { CONTRACTS } from "@/config/contracts";
 
@@ -112,6 +112,7 @@ export default function SwapCard() {
     setParsed(null);
     setStatus({ msg: "Validators are reading your request…", kind: "" });
     try {
+      await ensureWalletAuthorized(address);
       const client = getWriteClient(address);
       const tx = await client.writeContract({
         address: CONTRACTS.aggregator,
@@ -151,6 +152,7 @@ export default function SwapCard() {
     if (!address || !bestPool || raw <= 0n) return;
     setBusy(true);
     try {
+      await ensureWalletAuthorized(address);
       const client = getWriteClient(address);
       const pool = bestPool as `0x${string}`;
 
@@ -184,6 +186,7 @@ export default function SwapCard() {
     setClaiming(symbol);
     setStatus({ msg: `Claiming ${symbol}…`, kind: "" });
     try {
+      await ensureWalletAuthorized(address);
       const client = getWriteClient(address);
       const tx = await client.writeContract({
         address: CONTRACTS.faucet, functionName: "claim", args: [symbol], value: 0n,
