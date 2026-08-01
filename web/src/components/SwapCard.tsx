@@ -2,23 +2,20 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { useAccount } from "wagmi";
-import { getWriteClient, addr, ensureWalletAuthorized, type Eip1193Provider } from "@/config/genlayer";
+import { getWriteClient, ensureWalletAuthorized, type Eip1193Provider } from "@/config/genlayer";
+import { DEX } from "@/config/contracts";
 import { TransactionStatus } from "genlayer-js/types";
-import { CONTRACTS } from "@/config/contracts";
 
-/* ---------- formatting only — no routing math lives in the browser ---------- */
 const BASE = 10n ** 18n;
 
 function big(s: string | null | undefined): bigint {
   try { return s ? BigInt(s) : 0n; } catch { return 0n; }
 }
-
 function fmt(raw: bigint, places = 4): string {
   const whole = raw / BASE;
   const frac = (raw % BASE).toString().padStart(18, "0").slice(0, places);
   return `${whole.toLocaleString()}.${frac}`;
 }
-
 function toRaw(amount: string): bigint {
   if (!amount || isNaN(Number(amount))) return 0n;
   const [w = "0", f = ""] = amount.split(".");
@@ -26,31 +23,22 @@ function toRaw(amount: string): bigint {
 }
 
 type StateResp = {
-  pools: Record<string, { a: string; b: string }>;
-  balances: { tGEN: string; tUSDC: string };
+  reserves: { pool1: { gen: string; usdc: string }; pool2: { gen: string; usdc: string } };
+  balances: { tGEN: string; tUSDC: string; tETH: string };
   claimsLeft: string | null;
-  lastIntent: string | null;
+  errors: string[];
+};
+type QuoteResp = {
+  bestPool: string;
+  bestOut: string;
+  pools: { key: string; label: string; index: string; out: string }[];
   errors: string[];
 };
 
-type QuoteResp = {
-  bestPool: string | null;
-  bestOut: string;
-  pools: { key: string; label: string; address: string; out: string }[];
-  errors: string[];
-};
+const SLIPPAGE_BPS = 100; // 1% tolerance for the natural-language path
 
 export default function SwapCard() {
   const { address, isConnected, connector } = useAccount();
-
-  /** Provider of the wallet the user picked in RainbowKit (EIP-6963). */
-  const activeProvider = async (): Promise<Eip1193Provider | undefined> => {
-    try {
-      return (await connector?.getProvider()) as Eip1193Provider | undefined;
-    } catch {
-      return undefined;
-    }
-  };
 
   const [amountIn, setAmountIn] = useState("");
   const [state, setState] = useState<StateResp | null>(null);
@@ -59,13 +47,17 @@ export default function SwapCard() {
 
   const [intentText, setIntentText] = useState("");
   const [parsing, setParsing] = useState(false);
-  const [parsed, setParsed] = useState<{ token_in?: string; token_out?: string; amount?: string; error?: string } | null>(null);
+  const [parsed, setParsed] = useState<{ token_in?: string; token_out?: string; amount?: string } | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [claiming, setClaiming] = useState<string | null>(null);
   const [status, setStatus] = useState<{ msg: string; kind: "" | "ok" | "err" }>({ msg: "", kind: "" });
 
-  /* ---- balances + reserves (server-side reads) ---- */
+  const activeProvider = async (): Promise<Eip1193Provider | undefined> => {
+    try { return (await connector?.getProvider()) as Eip1193Provider | undefined; }
+    catch { return undefined; }
+  };
+
   const refresh = useCallback(async (fresh = false) => {
     try {
       const q = new URLSearchParams();
@@ -74,29 +66,23 @@ export default function SwapCard() {
       const res = await fetch(`/api/state${q.toString() ? `?${q}` : ""}`, { cache: "no-store" });
       const data: StateResp = await res.json();
       setState(data);
-      if (data.errors?.length) console.warn("state read errors:", data.errors);
-    } catch (e) {
-      console.error("state fetch failed:", e);
-    }
+      if (data.errors?.length) console.warn("state errors:", data.errors);
+    } catch (e) { console.error("state fetch failed:", e); }
   }, [address]);
 
   useEffect(() => { refresh(); }, [refresh]);
 
-  /* ---- the route itself comes from the aggregator contract, on-chain ---- */
   const raw = toRaw(amountIn);
 
   const loadQuote = useCallback(async (rawAmount: bigint) => {
     if (rawAmount <= 0n) { setQuote(null); return; }
     setQuoting(true);
     try {
-      const res = await fetch(`/api/quote?amount=${rawAmount.toString()}`, { cache: "no-store" });
+      const res = await fetch(`/api/quote?tokenIn=tGEN&amount=${rawAmount.toString()}`, { cache: "no-store" });
       const data: QuoteResp = await res.json();
       setQuote(data);
       if (data.errors?.length) console.warn("quote errors:", data.errors);
-    } catch (e) {
-      console.error("quote fetch failed:", e);
-      setQuote(null);
-    }
+    } catch (e) { console.error("quote fetch failed:", e); setQuote(null); }
     setQuoting(false);
   }, []);
 
@@ -108,78 +94,27 @@ export default function SwapCard() {
   const balIn = big(state?.balances.tGEN);
   const balOut = big(state?.balances.tUSDC);
   const bestOut = big(quote?.bestOut);
-  const bestPool = quote?.bestPool ?? null;
-  const bestLabel = quote?.pools.find(
-    (p) => p.address.toLowerCase() === (bestPool ?? "").toLowerCase()
-  )?.label;
+  const bestPool = quote?.bestPool ?? "0";
+  const bestLabel = bestPool === "1" ? "Pool #1" : bestPool === "2" ? "Pool #2" : "";
 
-  /* ---- AI intent ---- */
-  const doParse = async () => {
-    const text = intentText.trim();
-    if (!address || !text) return;
-    setParsing(true);
-    setParsed(null);
-    setStatus({ msg: "Validators are reading your request…", kind: "" });
-    try {
-      const provider = await activeProvider();
-      await ensureWalletAuthorized(address, provider);
-      const client = getWriteClient(address, provider);
-      const tx = await client.writeContract({
-        address: CONTRACTS.aggregator,
-        functionName: "parse_swap_intent",
-        args: [text],
-        value: 0n,
-      });
-      await client.waitForTransactionReceipt({ hash: tx, status: TransactionStatus.ACCEPTED });
-
-      const res = await fetch(`/api/state?fresh=1${address ? `&address=${address}` : ""}`, { cache: "no-store" });
-      const data: StateResp = await res.json();
-      setState(data);
-
-      let obj: typeof parsed = null;
-      try { obj = data.lastIntent ? JSON.parse(data.lastIntent) : null; } catch { obj = null; }
-      setParsed(obj);
-
-      if (obj?.error) {
-        setStatus({ msg: `Not understood as a swap: ${obj.error}`, kind: "err" });
-      } else if (obj?.amount && obj.token_in === "tGEN" && obj.token_out === "tUSDC") {
-        setAmountIn(obj.amount);
-        setStatus({ msg: "Intent parsed on-chain and applied", kind: "ok" });
-      } else if (obj?.amount) {
-        setStatus({ msg: `Parsed ${obj.token_in} → ${obj.token_out}, but only tGEN → tUSDC is routable today`, kind: "err" });
-      } else {
-        setStatus({ msg: "Could not read the parsed result", kind: "err" });
-      }
-    } catch (e) {
-      const m = e instanceof Error ? e.message : String(e);
-      setStatus({ msg: `Parse failed: ${m.slice(0, 100)}`, kind: "err" });
-    }
-    setParsing(false);
-  };
-
-  /* ---- swap through the pool the contract chose ---- */
+  // direct swap: one atomic call with a 1% min_out floor derived from the quote
   const doSwap = async () => {
-    if (!address || !bestPool || raw <= 0n) return;
+    if (!address || raw <= 0n || bestOut <= 0n) return;
     setBusy(true);
     try {
       const provider = await activeProvider();
       await ensureWalletAuthorized(address, provider);
       const client = getWriteClient(address, provider);
-      const pool = bestPool as `0x${string}`;
+      const minOut = (bestOut * BigInt(10000 - SLIPPAGE_BPS)) / 10000n;
 
-      setStatus({ msg: "1/2 · sending tGEN to the pool…", kind: "" });
-      const tx1 = await client.writeContract({
-        address: CONTRACTS.tGEN, functionName: "transfer", args: [addr(pool), raw], value: 0n,
+      setStatus({ msg: "Swapping…", kind: "" });
+      const tx = await client.writeContract({
+        address: DEX, functionName: "swap",
+        args: ["tGEN", "tUSDC", raw, minOut], value: 0n,
       });
-      await client.waitForTransactionReceipt({ hash: tx1, status: TransactionStatus.ACCEPTED });
+      await client.waitForTransactionReceipt({ hash: tx, status: TransactionStatus.ACCEPTED });
 
-      setStatus({ msg: "2/2 · swapping via the chosen route…", kind: "" });
-      const tx2 = await client.writeContract({
-        address: pool, functionName: "swap_a_for_b", args: [raw, 0, addr(address)], value: 0n,
-      });
-      await client.waitForTransactionReceipt({ hash: tx2, status: TransactionStatus.ACCEPTED });
-
-      setStatus({ msg: `Swapped for ${fmt(bestOut)} tUSDC via ${bestLabel ?? "the best pool"}`, kind: "ok" });
+      setStatus({ msg: `Swapped for ${fmt(bestOut)} tUSDC via ${bestLabel}`, kind: "ok" });
       setAmountIn("");
       setQuote(null);
       await refresh(true);
@@ -187,9 +122,46 @@ export default function SwapCard() {
     } catch (e) {
       const m = e instanceof Error ? e.message : String(e);
       setStatus({ msg: `Swap failed: ${m.slice(0, 100)}`, kind: "err" });
-      console.error("swap:", e);
     }
     setBusy(false);
+  };
+
+  // natural language: parse AND swap atomically, in one caller-bound tx
+  const doIntent = async () => {
+    const text = intentText.trim();
+    if (!address || !text) return;
+    setParsing(true);
+    setParsed(null);
+    setStatus({ msg: "Validators are reading and executing your request…", kind: "" });
+    try {
+      const provider = await activeProvider();
+      await ensureWalletAuthorized(address, provider);
+      const client = getWriteClient(address, provider);
+
+      const tx = await client.writeContract({
+        address: DEX, functionName: "swap_with_intent",
+        args: [text, SLIPPAGE_BPS], value: 0n,
+      });
+      const receipt = await client.waitForTransactionReceipt({ hash: tx, status: TransactionStatus.ACCEPTED });
+
+      // try to surface the parsed intent from the tx return payload
+      let p: { token_in?: string; token_out?: string; amount?: string } | null = null;
+      try {
+        const raw0 = (receipt as unknown as { result?: { payload?: { readable?: string } } })?.result?.payload?.readable;
+        if (raw0) { const obj = JSON.parse(raw0); p = obj.parsed ?? null; }
+      } catch { /* ignore */ }
+      setParsed(p);
+
+      setStatus({ msg: "Parsed and swapped on-chain", kind: "ok" });
+      setIntentText("");
+      await refresh(true);
+      setTimeout(() => { refresh(true); }, 4000);
+    } catch (e) {
+      const m = e instanceof Error ? e.message : String(e);
+      const nice = /not a swap/i.test(m) ? "That wasn't understood as a swap." : `Failed: ${m.slice(0, 100)}`;
+      setStatus({ msg: nice, kind: "err" });
+    }
+    setParsing(false);
   };
 
   const doClaim = async (symbol: string) => {
@@ -201,7 +173,7 @@ export default function SwapCard() {
       await ensureWalletAuthorized(address, provider);
       const client = getWriteClient(address, provider);
       const tx = await client.writeContract({
-        address: CONTRACTS.faucet, functionName: "claim", args: [symbol], value: 0n,
+        address: DEX, functionName: "claim", args: [symbol], value: 0n,
       });
       await client.waitForTransactionReceipt({ hash: tx, status: TransactionStatus.ACCEPTED });
       setStatus({ msg: `Claimed 1000 ${symbol}`, kind: "ok" });
@@ -216,7 +188,7 @@ export default function SwapCard() {
 
   const hasAmount = raw > 0n;
   const insufficient = hasAmount && raw > balIn;
-  const canSwap = isConnected && hasAmount && !!bestPool && !insufficient && !busy && !quoting;
+  const canSwap = isConnected && hasAmount && bestOut > 0n && !insufficient && !busy && !quoting;
 
   return (
     <>
@@ -224,22 +196,22 @@ export default function SwapCard() {
         <div className="intent">
           <div className="intent-head">
             <span className="intent-title">Say it in plain English</span>
-            <span className="intent-tag">parsed on-chain</span>
+            <span className="intent-tag">parsed + swapped on-chain</span>
           </div>
           <div className="intent-row">
             <input
               className="intent-input"
-              placeholder="swap 50 tGEN for USDC"
+              placeholder="swap 20 tGEN for USDC"
               value={intentText}
               onChange={(e) => setIntentText(e.target.value)}
-              onKeyDown={(e) => { if (e.key === "Enter" && !parsing) doParse(); }}
+              onKeyDown={(e) => { if (e.key === "Enter" && !parsing) doIntent(); }}
               disabled={parsing}
             />
-            <button className="intent-btn" onClick={doParse} disabled={parsing || !intentText.trim()}>
-              {parsing ? "Reading…" : "Parse"}
+            <button className="intent-btn" onClick={doIntent} disabled={parsing || !intentText.trim()}>
+              {parsing ? "Working…" : "Swap"}
             </button>
           </div>
-          {parsed && !parsed.error && (
+          {parsed && (
             <div className="intent-out">
               <span className="intent-chip">{parsed.token_in}</span>
               <span className="intent-arrow">→</span>
@@ -248,7 +220,8 @@ export default function SwapCard() {
             </div>
           )}
           <p className="intent-note">
-            An LLM extracts the intent; every validator independently judges the result before it is accepted.
+            An LLM extracts the intent and the swap executes in the SAME transaction, bound to you —
+            every validator independently judges the parse before it is accepted.
           </p>
         </div>
       )}
@@ -300,12 +273,12 @@ export default function SwapCard() {
         {hasAmount && !quoting && quote && bestOut > 0n && (
           <div className="route">
             <div className="route-head">
-              <span>Route chosen by <b>the aggregator contract</b></span>
+              <span>Route chosen by <b>the DEX contract</b></span>
               <span>on-chain</span>
             </div>
             {quote.pools.map((p) => {
               const out = big(p.out);
-              const isWin = p.address.toLowerCase() === (bestPool ?? "").toLowerCase();
+              const isWin = p.index === bestPool;
               const pct = bestOut > 0n ? Number((out * 100n) / bestOut) : 0;
               return (
                 <div key={p.key} className={`route-row ${isWin ? "win" : ""}`}>
@@ -321,9 +294,7 @@ export default function SwapCard() {
             })}
             <div className="route-meta">
               <span>Fee 0.30%</span>
-              {bestPool && (
-                <span className="mono">{bestPool.slice(0, 6)}…{bestPool.slice(-4)}</span>
-              )}
+              <span>1% max slippage</span>
             </div>
           </div>
         )}
@@ -336,7 +307,7 @@ export default function SwapCard() {
               : insufficient ? "Insufficient tGEN"
               : !hasAmount ? "Enter an amount"
               : quoting ? "Getting the best route…"
-              : !bestPool ? "No route available"
+              : bestOut <= 0n ? "No route available"
               : "Swap"}
           </button>
         )}
@@ -357,7 +328,7 @@ export default function SwapCard() {
         </div>
       )}
 
-      {status.msg && !busy && <div className={`status ${status.kind}`}>{status.msg}</div>}
+      {status.msg && !busy && !parsing && <div className={`status ${status.kind}`}>{status.msg}</div>}
     </>
   );
 }
