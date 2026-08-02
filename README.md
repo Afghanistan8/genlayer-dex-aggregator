@@ -1,403 +1,268 @@
-# GenLayer Lending &amp; Borrowing Protocol
+# GenLayer DEX Aggregator
 
-I built a collateralized lending protocol on GenLayer where you supply tGEN as
-collateral and borrow tUSDC against it. The part I actually care about is where
-the price comes from: my contract reads it live, on-chain, from an AMM pool that
-belongs to a **different project in a different repository**, and when a position
-goes bad it instructs that same pool to sell the collateral.
+An AI-native DEX aggregator built as a single Intelligent Contract on GenLayer.
+You can describe a swap in plain English, the contract parses that sentence
+on-chain with an LLM, a validator committee agrees the parse was faithful, and
+the same transaction routes the trade to whichever pool pays out the most — all
+atomically, and all bound to you.
 
-The two codebases share nothing. No imported package, no shared types, no
-monorepo. One address stored in one storage slot is the entire integration
-surface.
-
-I'd already built and shipped my DEX aggregator on GenLayer — the tokens, the AMM
-pools, the routing, the aggregator that picks the best pool. This project asks the
-follow-up question: **can something else safely build on top of it?** Not by
-forking it, not by vendoring it, but by treating it as live on-chain
-infrastructure the way a real protocol would.
-
-The answer is yes — but the mechanics are genuinely different from an EVM chain,
-and that difference drove every design decision here.
-
-- **Lending contract:** `0x604A423FB01b5a17D112360C0495685579767eDE`
-- **Network:** GenLayer studionet (chain 61999)
-- **Stack:** Python Intelligent Contracts · Next.js + genlayer-js frontend
+I built the first version as several contracts — separate tokens, pools, a
+registry and an aggregator. It worked, but a security review correctly pointed
+out that the design let any contract register as a "pool" and receive a user's
+tokens, and that splitting a swap into a transfer step and a swap step left no
+binding between who deposited and who swapped, and no way to recover funds if
+the second step failed. This version is a ground-up redesign that fixes all of
+that by keeping everything inside one contract.
 
 ---
 
-## The constraint everything is built around
+## Live deployment
 
-GenLayer gives a contract two ways to reach another contract, and they are not
-symmetric:
+Deployed and working on **GenLayer studionet (chain ID 61999)**.
 
-| | behaviour | returns a value? |
-|---|---|---|
-| `view()` | **synchronous** — runs inside my transaction | yes, immediately |
-| `emit()` | **asynchronous** — queues a message for a later consensus round | no, never |
+| | |
+| --- | --- |
+| Contract | `GenLayerDEX` |
+| Address | `0xDdC1844E9D7d3B2385ebebA44D2AB937EDe6CD3a` |
+| Live app | https://genlayer-dex-aggregator.vercel.app |
 
-There is no synchronous cross-contract **write**. That single fact is the whole
-story.
-
-Reading a price is easy: I call `quote_a_for_b` on the pool with `view()` and get
-the number back in the same transaction, so my borrowing limits and health checks
-are computed against a genuinely live price. But *acting* on another contract —
-telling the pool to actually sell something — can only be queued. The swap runs
-later, in its own round, and hands nothing back to me.
-
-On Aave, liquidation is one atomic transaction: seize the collateral, swap it,
-repay the debt, all or nothing. I can't write that here. So my liquidation is a
-**three-transaction saga**:
-
-```
-Tx 1   liquidate(user)
-       ├─ view()  → live quote from Pool #1 confirms the position is underwater
-       ├─ seizes the borrower's entire collateral
-       ├─ emit()  → transfer the collateral to the pool
-       └─ emit()  → swap it, proceeds addressed back to me
-                    (returns nothing — I get no proceeds in this transaction)
-
-Tx 2   the pool's own consensus round
-       └─ the swap executes and sends tUSDC to my contract
-
-Tx 3   settle_liquidation(liq_id)
-       ├─ books the tUSDC balance increase as the proceeds
-       ├─ repays the borrower's debt with them
-       └─ marks the id settled, releases the lock
-```
-
-I designed it as an explicit saga rather than pretending the swap is instant,
-because pretending would produce a contract that silently loses money the first
-time a child message is delayed. Which is exactly what happened on my first
-settlement attempt — and the guard caught it.
-
-### Why settlement is a reconcile, not a callback
-
-The obvious design is for the pool to call me back when the swap lands. I
-deliberately didn't do that, because it would mean editing the DEX repo to teach
-it about a protocol it shouldn't know exists — and the decoupling is the entire
-point of this build.
-
-So settlement pulls instead of being pushed. Once the swap finalizes, anyone can
-call `settle_liquidation(liq_id)`, and the contract measures its own tUSDC balance
-against what it has already booked. The difference is the proceeds. The DEX repo
-has zero lines of code about lending, and I never touched it.
+One contract holds the token ledger, the pools, the faucet, the router and the
+natural-language parser. There is nothing else to trust.
 
 ---
 
-## What the contract does
+## The security model (why this is one contract)
 
-This is the source of truth and it matches `contracts/lending.py` exactly. If a
-behaviour isn't described here, it isn't implemented.
+On GenLayer, a contract that writes to another contract does so by emitting an
+asynchronous message — the write is not a synchronous call whose result the
+caller can inspect and react to in the same execution. That means a router
+spread across several contracts cannot guarantee that "take the user's tokens,
+route, check slippage, pay out" all happen as one indivisible step. The gap
+between those steps is exactly where the original design was unsafe.
 
-### Collateral, debt, and pricing
+So I moved everything into a single contract with an internal ledger. A swap is
+now one synchronous method, and every concern the review raised is handled
+inside it:
 
-Collateral is tGEN. Debt is tUSDC. Collateral is valued by calling
-`quote_a_for_b` on Pool #1 — a live constant-product quote with the pool's 0.30%
-fee applied, computed from its current reserves. There is no stored price, no
-oracle, and no hardcoded rate anywhere in this contract.
+- **No fake pools.** Pools are internal state (`p1_gen/p1_usdc`,
+  `p2_gen/p2_usdc`), not external contracts. Their identity and reserves are
+  intrinsic and cannot be spoofed or injected by anything on the outside.
+- **Sender binding.** Every swap spends only `gl.message.sender_address`'s own
+  internal balance. No one can act on tokens another account holds.
+- **Atomic execution with recovery.** Routing, the slippage check and
+  settlement all run in `_do_swap`. If anything fails — including an unmet
+  `min_out` — the method raises and the whole transaction reverts with no state
+  change. Nothing can be left stranded, because there is no deposit-then-swap
+  gap to strand it in.
+- **Slippage protection.** The caller passes `min_out`; if the routed output is
+  below it, the swap reverts before any balances move.
+- **Caller-bound intents.** `swap_with_intent` parses the sentence AND executes
+  the swap in the same transaction, bound to the caller. A parsed intent can
+  never be replayed by, or applied to, anyone else.
 
-### Custody is push-based
-
-The tokens I wrote for the DEX are **transfer-only** — there is no
-`approve`/`transferFrom` in them at all. So supplying, repaying and funding each
-take two transactions:
-
-1. you transfer the tokens to the lending contract
-2. you call `supply()` / `repay()` / `fund()`, and the contract credits you only
-   for the balance increase it can actually observe
-
-This mirrors the push model my AMM pool already uses for swaps and liquidity
-seeding, so the two protocols behave consistently.
-
-### Payouts are asynchronous
-
-`borrow()` and `withdraw()` record the state change immediately and send tokens
-with `emit().transfer(...)`. The tokens arrive after that child message finalizes
-— one consensus round later. **Your debt exists before your money does.** That
-asymmetry is inherent to the platform, not a shortcut on my part.
-
-### Method reference
-
-| method | type | what it does |
-|---|---|---|
-| `live_collateral_value(amount)` | view | live tUSDC value of `amount` tGEN, read cross-contract from Pool #1 |
-| `max_borrow(user)` | view | remaining borrowing power — 75% of live collateral value, minus existing debt |
-| `is_liquidatable(user)` | view | true when debt exceeds 80% of live collateral value |
-| `get_collateral` / `get_debt` | view | per-user position |
-| `get_tracked_collateral` / `get_tracked_liquidity` | view | protocol-wide booked balances |
-| `get_liq_pending` | view | whether a liquidation is awaiting settlement |
-| `fund(amount)` | write | books transferred tUSDC as lendable liquidity (permissionless) |
-| `supply(amount)` | write | books transferred tGEN as your collateral |
-| `borrow(amount)` | write | records debt, emits the tUSDC payout; enforces 75% LTV against a live quote |
-| `repay(amount)` | write | books transferred tUSDC against your debt |
-| `withdraw(amount)` | write | emits collateral back; re-checks LTV against a fresh quote first |
-| `liquidate(user)` | write | permissionless; seizes collateral, emits transfer + swap with a 3% slippage guard |
-| `settle_liquidation(liq_id)` | write | permissionless; books proceeds, clears debt, releases the lock — idempotent |
-| `set_trusted_dex` / `set_trusted_pool` | write | owner-only; lets me repoint at redeployed DEX contracts without redeploying this one |
-
-### Risk parameters, as deployed
-
-- **Loan-to-value: 75%** (`ltv_bps = 7500`) — the most you can borrow against your
-  collateral's live value
-- **Liquidation threshold: 80%** (`liquidation_bps = 8000`) — past this, anyone can
-  liquidate you
-- **Slippage guard: 3%** — a liquidation swap must return at least 97% of the quote
-  taken at trigger time, or it fails rather than dumping at any price
+I verified the recovery property directly: I sent a swap with an impossible
+`min_out`. The transaction was accepted by consensus, but the swap reverted and
+my balance was unchanged — the atomic rollback the review asked for, proven
+on-chain.
 
 ---
 
-## What it does *not* do
+## What happens when you swap
 
-I'd rather state these than let anyone infer features that aren't there.
+Two entry points, both atomic and both bound to the caller:
 
-- **No interest.** Debt repaid equals debt borrowed. Nothing accrues.
-- **No yield and no LP shares.** Whoever funds the protocol earns nothing, and
-  funded liquidity cannot be withdrawn in this version.
-- **No liquidator bonus.** Triggering a liquidation pays nothing. In a real
-  protocol that incentive is what makes liquidations happen at all; here it's out
-  of scope.
-- **Full-position liquidations only.** No partial liquidations.
-- **Surplus is not refunded.** If the collateral sells for more than the debt, the
-  excess stays with the protocol as liquidity. The borrower doesn't get it back.
-- **The aggregator is recorded but never called.** The contract stores my DEX
-  aggregator's address in `trusted_dex` and the owner can update it, but **no
-  method in this version reads it**. All pricing and all execution go through
-  Pool #1 directly. Routing liquidations through the aggregator's best-pool
-  selection is the natural next step — it is not something I'm claiming today.
-- **No AI.** GenLayer's `gl.nondet` LLM and web-access features are not used here.
-  This protocol is entirely deterministic. I have a design for an AI risk gate that
-  would judge market conditions before liquidating, but a design isn't a feature,
-  so it isn't in the contract.
+**Typed swap** — `swap(token_in, token_out, amount_in, min_out)`. The interface
+reads the best quote from the contract, sets `min_out` to that quote minus 1%,
+and sends one transaction. Routing, slippage and settlement happen inside it.
+
+**Natural-language swap** — `swap_with_intent(request, max_slippage_bps)`:
+
+1. Your sentence ("swap 20 tGEN for USDC") goes to the contract.
+2. The leader validator runs an LLM to extract
+   `{"token_in": "tGEN", "token_out": "tUSDC", "amount": "20"}` through
+   `gl.eq_principle.prompt_non_comparative`.
+3. Every other validator independently judges the result against criteria I
+   wrote into the contract — valid JSON, real symbols, an amount that matches
+   the request. They agree on *meaning*, not identical text.
+4. In the same transaction, the contract derives `min_out` from your slippage
+   tolerance, routes to the best pool, and settles — or reverts if the sentence
+   wasn't a swap or slippage isn't met.
 
 ---
 
-## How I built it, and what I verified
+## Routing, with real numbers
 
-I built this in three milestones, each one deployed and proven on-chain before I
-started the next. Every number below came from a real transaction on studionet.
-
-### M1 — prove the cross-contract read
-
-Before writing a single line of lending logic, I deployed a contract whose only
-job was to call the pool. If that didn't work, nothing else was worth building.
+Each pool prices a swap with the constant-product formula, taking a 0.30% fee
+from the input:
 
 ```
-genlayer call 0xF87A552bEb72ea870CB17732421744E4374Bbb44 live_collateral_value --args 100
-→ 68
+in_after_fee = amount_in * (10000 - 30) / 10000
+amount_out   = (in_after_fee * reserve_out) / (reserve_in + in_after_fee)
 ```
 
-That 68 is Pool #1's live constant-product quote, fee included, against reserves
-my own earlier DEX swaps had already moved. Not a mock, not a constant — a
-synchronous cross-contract call into a separately deployed protocol.
+`best_quote()` and `best_pool()` ask every pool for its output on that exact
+amount and return the winner. The interface displays those contract return
+values directly — it does not compute routes itself.
 
-### M2 — custody, borrowing, and the async payout
+Pool #1 is seeded 1000/1000 and Pool #2 is seeded 1000/800, so they quote
+different prices for the same trade. A worked example from the deployed
+contract: swapping **100 tGEN** into a fresh Pool #1 returns
+**90.661089 tUSDC** — exactly `100 × 0.997 × 1000 / (1000 + 99.7)`. As swaps
+shift reserves, the winning pool changes on its own; after enough tGEN had gone
+into Pool #1, a later swap routed through Pool #2 instead. Nothing about which
+pool wins is hardcoded — it follows the reserves.
 
-With pricing proven, I added supply/borrow/repay/withdraw/fund on the push custody
-model. The smoke test:
+---
 
-| step | result |
-|---|---|
-| supply 100 tGEN | booked |
-| `fund(50)` | → 50 |
-| `max_borrow` | → **51** (exactly 75% of the live 68 quote) |
-| `borrow(30)` | → 30 |
-| `get_debt` | → 30 |
-| `get_tracked_liquidity` | → 20 |
+## The natural-language layer
 
-The borrow receipt is where the async model became visible for the first time —
-the queued child message paying out the tokens:
+This is the part that only works because of GenLayer. What I find most telling
+is visible in the transaction receipts: the leader ran `openai/gpt-5.4` while
+the validators ran `policy:prd-gemini`, `policy:prd-kimi` and
+`policy:prd-gpt-5-4`. Different model families, from different providers,
+independently agreeing that one output satisfied the stated criteria — and only
+then is the swap it drives allowed to settle. A non-swap sentence produces an
+`error` from the parser, and the transaction reverts.
 
-```json
-"messages": [
-  { "recipient": "0xa04E4F945d941eD491C194E2BD29A4da06c37f07",
-    "data": "…method transfer…",
-    "onAcceptance": false }
-]
-```
+---
 
-That's the same machinery the liquidation saga would need, working.
+## Contract API
 
-### M3 — the liquidation saga
+`GenLayerDEX` — one contract, written in Python.
 
-To test liquidation I had to manufacture a crash, which meant using my own DEX
-against my own lending protocol: I dumped 300 tGEN into Pool #1, which moved the
-reserves enough to push the collateral's value below the 80% floor.
+| Method | Type | What it does |
+| --- | --- | --- |
+| `swap(token_in, token_out, amount_in, min_out)` | write | Atomic, sender-bound swap; reverts if `min_out` unmet |
+| `swap_with_intent(request, max_slippage_bps)` | write | Parses the sentence and swaps in one caller-bound tx |
+| `claim(symbol)` | write | Credits 1000 test tokens to the caller's ledger |
+| `balance_of(symbol, who)` | view | Internal balance of a token for an address |
+| `get_reserve(pool, symbol)` | view | A pool's current reserve of a token |
+| `pool_quote(pool, token_in, amount_in)` | view | One pool's output for a swap |
+| `best_quote(token_in, amount_in)` | view | The best output across pools |
+| `best_pool(token_in, amount_in)` | view | The pool that gives the best output |
+| `claims_left(who)` | view | Faucet claims remaining for an address |
 
-| step | result |
-|---|---|
-| `is_liquidatable` after the dump | → **true** |
-| `liquidate(user)` | collateral seized (`get_collateral` → 0), transfer + swap emitted |
-| the pool's round | swap delivered **44** tUSDC into my contract |
-| first `settle_liquidation(0)` | **reverted on its own guard** — the swap hadn't finalized yet |
-| retry | → repaid 38 |
+Swappable pair: tGEN/tUSDC, both directions. The 0.30% fee stays in the pool
+reserve — there are no LP tokens, no fee distribution and no refunds. Pool
+reserves are protocol-seeded demo liquidity.
 
-Final state:
+---
 
-| after settlement | value |
-|---|---|
-| borrower debt | **0** |
-| borrower collateral | **0** |
-| protocol liquidity | **56** |
-| liquidation pending | **false** |
+## The interface
 
-The early-settlement revert is my favourite part of this build. Consensus accepted
-the transaction, the `proceeds > 0` assert fired, **no state changed**, and the
-retry a few minutes later settled cleanly. That's the idempotency and guard
-discipline doing exactly what an asynchronous saga needs it to do.
+A Next.js app with RainbowKit for wallet connection and genlayer-js for every
+contract call. It supports MetaMask, OKX, Phantom and Rabby, and signing is
+routed through the specific wallet you pick.
 
-### The frontend
+One constraint shaped the architecture: genlayer-js `readContract` is reliable
+in Node but not in the browser against hosted studionet. So **every read runs
+server-side** through two API routes — `/api/state` (balances, pool reserves,
+faucet claims) and `/api/quote` (the contract's `best_pool`/`best_quote` plus
+each pool's `pool_quote`). Writes stay in the browser, since only the browser
+can prompt your wallet, and their RPC is forwarded through `/api/rpc`, a
+same-origin proxy that talks to studionet server-side to avoid CORS.
 
-The UI is a Next.js app talking to the deployed contract, and every flow in it has
-been exercised against studionet: supply, borrow, repay, withdraw, fund, liquidate
-and settle.
-
-The page is laid out as a **schematic**, because the wiring is the story. The
-element at the top is a live wire running from my lending contract to Pool #1 with
-the current cross-contract quote flowing across it, and the liquidation panel shows
-the saga's three real stages — trigger, sell, settle — rather than hiding a
-multi-round process behind a spinner.
-
-Reads all happen server-side in a Node API route and are cached for 15 seconds,
-with no background polling. That's not an optimization; it's a requirement (see
-Engineering notes).
+The result is that every routed number in the UI is a contract return value.
 
 ---
 
 ## Running it
 
-### Contracts
+Deploy the single contract (it self-seeds its pools and faucet on construction):
 
 ```bash
-genlayer network studionet
-
-genlayer deploy --contract contracts/lending.py \
-  --args addr#9D5D33AF40781B6A41E3865df7B9bEF36adc6005 \
-         addr#6A732A632972fC3cF8a76b3CfeE3356C549c761C \
-         addr#d978F743Ce2Bad27c00A329F44f8F16b401F556C \
-         addr#a04E4F945d941eD491C194E2BD29A4da06c37f07 \
-         7500 8000
+genlayer network set studionet
+genlayer deploy --contract ./contracts/dex.py
 ```
 
-Constructor order is `(dex, pool, collateral_token, debt_token, ltv_bps,
-liquidation_bps)`. Address arguments **must** use the `addr#` form.
+Try it from the CLI:
 
-### Frontend
+```bash
+# claim, then check your internal balance
+genlayer write <DEX> claim --args tGEN
+genlayer call  <DEX> balance_of --args tGEN <your-address>
+
+# see the route the contract picks for 100 tGEN
+genlayer call  <DEX> best_pool  --args tGEN 100000000000000000000
+genlayer call  <DEX> best_quote --args tGEN 100000000000000000000
+
+# atomic swap with a slippage floor
+genlayer write <DEX> swap --args tGEN tUSDC 100000000000000000000 90000000000000000000
+
+# natural-language swap (parse + execute in one tx), 1% max slippage
+genlayer write <DEX> swap_with_intent --args "swap 20 tGEN for USDC" 100
+```
+
+Then run the interface:
 
 ```bash
 cd web
 npm install
-npm run build     # always build before deploying — dev skips type-checking
 npm run dev
 ```
 
-On Vercel, set the Root Directory to `web`.
-
-### Deployed addresses
-
-| contract | address | repo |
-|---|---|---|
-| LendingProtocol | `0x604A423FB01b5a17D112360C0495685579767eDE` | this |
-| Pool #1 (tGEN/tUSDC, 30bps) | `0x6A732A632972fC3cF8a76b3CfeE3356C549c761C` | DEX |
-| DEX aggregator | `0x9D5D33AF40781B6A41E3865df7B9bEF36adc6005` | DEX |
-| tGEN | `0xd978F743Ce2Bad27c00A329F44f8F16b401F556C` | DEX |
-| tUSDC | `0xa04E4F945d941eD491C194E2BD29A4da06c37f07` | DEX |
-
-Earlier milestone deployments are still on-chain: `0xF87A…bb44` (M1, read-only
-spike) and `0x41Aa…C656` (M2, before liquidation).
-
----
-
-## Known limitations
-
-These are real. I'd rather write them down than have someone find them.
-
-**Child message ordering.** `liquidate()` emits the collateral transfer and the
-swap as two separate messages and assumes they execute in that order. If the swap
-ran first it would fail its own receipt check and the collateral would sit at the
-pool awaiting manual recovery. Ordering has held on every run, but I'm relying on
-it rather than enforcing it.
-
-**One liquidation at a time.** Settlement identifies proceeds by measuring the
-contract's own balance delta, so a global lock permits only one pending
-liquidation. A `repay()` landing in that window would be counted into the
-settlement. Prompt settlement keeps the window small; it doesn't eliminate it.
-
-**studionet simulates consensus.** The appeal window and message re-execution
-aren't exercised the way a real network would exercise them. I wrote settlement to
-be idempotent and to check `gl.message.sender_address` regardless — but I can't
-claim those paths are battle-tested on this network.
-
-**Amounts are raw u256 units.** The contract is decimal-agnostic and the UI says so
-rather than displaying converted token amounts. Pool #1 is seeded at 18-decimal
-scale, so raw-unit positions are microscopic next to pool depth — fine for
-demonstrating mechanics, not a realistic position size.
-
-**The liquidate button targets your own address**, since this is a single-wallet
-demo.
-
-**studionet constraints.** 500 RPC requests per hour, and the network can be reset.
-If reserves or balances look wrong, that's the likeliest cause.
+The contract address lives in `web/src/config/contracts.ts` — the single place
+to update after a redeploy.
 
 ---
 
 ## Engineering notes
 
-Seven things that cost me real time on this build. They'd cost anyone else the
-same.
+Things that cost me real time and are not obvious from the docs:
 
-**`Depends` must be the pinned GenVM hash.** Using the documentation's
-`py-genlayer:test` got my contract rejected as `invalid_contract` before the
-constructor ever ran. The header that works is the pinned hash my DEX contracts
-already used: `py-genlayer:1jb45aa8ynh2a9c9xn3b7qqh8sm5q93hwfp7jqmwsfhh8jpz09h6`.
+**Cross-contract writes are asynchronous.** This is the finding that drove the
+whole redesign. Because a contract-to-contract write is an emitted message, not
+a synchronous call, you cannot compose "pull + swap + slippage check" atomically
+across contracts. Keeping the swap inside one contract is what makes atomicity
+guaranteed rather than hoped for.
 
-**Consensus success is not execution success.** A transaction can reach `ACCEPTED`
-with all five validators voting `AGREE` while its `execution_result` is `ERROR` —
-the committee agreeing that the contract *failed*. A deploy script checking only
-`status_name` will report a successful deployment of a contract that doesn't exist.
-Always read `execution_result`. Every confusing hour of this build traced back to
-this one behaviour.
+**Storage collections are pre-allocated.** GenVM zero-initialises every
+`TreeMap`/`DynArray` field before `__init__` runs. Constructing one yourself
+collides with the slot that already exists. `__init__` assigns only scalars; the
+four balance/claims maps start empty on their own.
 
-**Address arguments are not hex strings.** Passing an address as a string kills the
-constructor with `AttributeError: 'str' object has no attribute 'as_bytes'`. The
-CLI's `addr#` form handles it; in JavaScript you need a real `CalldataAddress` built
-from 20 raw bytes.
+**Address arguments are not strings.** Passing `"0x…"` to a method that takes an
+`Address` fails with `Missing or invalid parameters`. The VM expects a
+`CalldataAddress` built from 20 raw bytes.
 
-**The CLI bundles its own copy of genlayer-js.** A `CalldataAddress` constructed
-from my project's `node_modules` is a different class from the one the CLI's
-encoder expects, and it's rejected with `invalid calldata input '[object Object]'`.
-The CLI also caches deploy scripts as `*.compiled.js` and will happily re-run a
-stale compile while you edit the `.ts` next to it. Direct CLI deployment with
-`addr#` sidesteps both.
+**The browser is not the CLI.** Reads that work from `genlayer call` fail from a
+browser against hosted studionet. Moving reads to server-side API routes — the
+same Node environment the CLI uses — solved it.
 
-**Browser reads don't work against hosted studionet.** `readContract` returns data
-the SDK doesn't decode in the browser, and studionet sends no CORS headers. Every
-read in this app runs server-side in a Node route; only signing happens in the
-browser. Writes go through a same-origin RPC proxy for the same reason.
-
-**`args` needs a cast in TypeScript.** The SDK types `args` as
-`CalldataEncodable[]`, so helper functions accepting `unknown[]` fail type-checking
-— and only `npm run build` catches it, never `npm run dev`.
-
-**.NET file methods ignore PowerShell's working directory.**
-`[System.IO.File]::ReadAllText` resolves relative paths against the process's own
-directory, not wherever you've `cd`'d. Use absolute paths or your edit silently
-writes nowhere and you debug a file you never changed.
+Studionet also rate-limits at 500 requests/hour, so both read routes cache
+briefly.
 
 ---
 
-## What's next
+## Known limitations
 
-- Route liquidations through the aggregator's `best_pool` selection instead of a
-  single hardcoded pool — the aggregator address is already wired in, it just isn't
-  read yet.
-- Add the `gl.nondet` risk gate: fetch off-chain volatility and news, let the
-  validator committee agree on whether conditions favour liquidating now, and keep
-  every number the LLM touches out of the accounting. This is the piece that would
-  make the protocol genuinely GenLayer-native rather than a port of an EVM design.
-- Interest accrual, partial liquidations, and a liquidator incentive — the three
-  things that separate this from a protocol someone could actually use.
+Stated plainly rather than left to be discovered:
+
+- The interface routes **tGEN -> tUSDC** only. The contract supports both
+  directions; the UI wires up one.
+- **tETH is claimable but not in a pool**, so it is not swappable.
+- The faucet allows **up to 100 claims per address, counted across all three
+  tokens combined** (the claim counter is keyed by address, not by token).
+- Pool reserves are **protocol-seeded demo liquidity**. There is no
+  liquidity-provision flow, no LP tokens and no fee withdrawal.
+- Deployed on **studionet**, whose history can be reset.
 
 ---
 
-Built by Alpha — [@Asuzu_a](https://x.com/Asuzu_a) ·
-[github.com/Afghanistan8](https://github.com/Afghanistan8)
+## GenLayer features used
+
+- **Intelligent Contracts** — the whole DEX, written in Python
+- **LLM execution** — `gl.eq_principle.prompt_non_comparative` drives on-chain
+  intent extraction
+- **Equivalence Principle (non-comparative)** — validators agree on meaning
+  rather than byte-identical output
+- **Optimistic Democracy** — a committee settles a non-deterministic result;
+  receipts show different model families agreeing
+- **Storage collections** — `TreeMap` for the internal token ledger and faucet
+  accounting
+- **GenLayer CLI** and **genlayer-js** — deployment, and every read and write
+  from the application
+
+---
+
+Built by Alpha — [@Asuzu_a](https://x.com/Asuzu_a) - [Afghanistan8](https://github.com/Afghanistan8)

@@ -68,7 +68,7 @@ class GenLayerDEX(gl.Contract):
         self.owner = gl.message.sender_address
         self.fee_bps = 30                       # 0.30%
         self.faucet_amount = 1000 * (10 ** 18)  # 1000 tokens per claim
-        self.max_claims = 100                   # per address, per token (see claim)
+        self.max_claims = 100                   # total claims per address, across ALL tokens
         # protocol-seeded demo liquidity, deliberately different ratios so the
         # aggregator has a real routing choice
         self.p1_gen = 1000 * (10 ** 18)
