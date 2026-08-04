@@ -116,7 +116,10 @@ body {
   background: var(--surface); border: 3px solid var(--surface);
   outline: 1px solid var(--border);
   display: flex; align-items: center; justify-content: center;
+  padding: 0; cursor: pointer; transition: transform 0.12s ease, outline-color 0.2s ease;
 }
+.arrow:hover { transform: rotate(180deg); outline-color: var(--violet); }
+.arrow:active { transform: rotate(180deg) scale(0.94); }
 
 /* ----------------------------- route ------------------------------ */
 .route { margin-top: 14px; background: var(--surface-2); border: 1px solid var(--border-soft); border-radius: 16px; padding: 14px; }

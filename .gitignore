@@ -19,6 +19,10 @@ next-env.d.ts
 __pycache__/
 *.py[cod]
 
+# gltest / pytest local output
+.pytest_cache/
+artifacts/
+
 .vscode/
 .idea/
 .DS_Store

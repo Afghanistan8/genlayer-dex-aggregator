@@ -35,10 +35,24 @@ type QuoteResp = {
   errors: string[];
 };
 
-const SLIPPAGE_BPS = 100; // 1% tolerance for the natural-language path
+// The two swappable directions over the single tGEN/tUSDC pair.
+type Dir = "GEN_USDC" | "USDC_GEN";
+const DIRS: Record<Dir, { tokenIn: "tGEN" | "tUSDC"; tokenOut: "tGEN" | "tUSDC" }> = {
+  GEN_USDC: { tokenIn: "tGEN", tokenOut: "tUSDC" },
+  USDC_GEN: { tokenIn: "tUSDC", tokenOut: "tGEN" },
+};
+const ICO: Record<string, { cls: string; glyph: string }> = {
+  tGEN: { cls: "ico-gen", glyph: "G" },
+  tUSDC: { cls: "ico-usdc", glyph: "$" },
+};
+
+const SLIPPAGE_BPS = 100; // 1% tolerance for both the typed and natural-language paths
 
 export default function SwapCard() {
   const { address, isConnected, connector } = useAccount();
+
+  const [dir, setDir] = useState<Dir>("GEN_USDC");
+  const { tokenIn, tokenOut } = DIRS[dir];
 
   const [amountIn, setAmountIn] = useState("");
   const [state, setState] = useState<StateResp | null>(null);
@@ -74,11 +88,11 @@ export default function SwapCard() {
 
   const raw = toRaw(amountIn);
 
-  const loadQuote = useCallback(async (rawAmount: bigint) => {
+  const loadQuote = useCallback(async (rawAmount: bigint, sym: string) => {
     if (rawAmount <= 0n) { setQuote(null); return; }
     setQuoting(true);
     try {
-      const res = await fetch(`/api/quote?tokenIn=tGEN&amount=${rawAmount.toString()}`, { cache: "no-store" });
+      const res = await fetch(`/api/quote?tokenIn=${sym}&amount=${rawAmount.toString()}`, { cache: "no-store" });
       const data: QuoteResp = await res.json();
       setQuote(data);
       if (data.errors?.length) console.warn("quote errors:", data.errors);
@@ -86,18 +100,27 @@ export default function SwapCard() {
     setQuoting(false);
   }, []);
 
+  // Re-quote whenever the amount OR the direction changes.
   useEffect(() => {
-    const t = setTimeout(() => { loadQuote(raw); }, 600);
+    const t = setTimeout(() => { loadQuote(raw, tokenIn); }, 600);
     return () => clearTimeout(t);
-  }, [amountIn, loadQuote, raw]);
+  }, [amountIn, tokenIn, loadQuote, raw]);
 
-  const balIn = big(state?.balances.tGEN);
-  const balOut = big(state?.balances.tUSDC);
+  const balances = state?.balances;
+  const balIn = big(tokenIn === "tGEN" ? balances?.tGEN : balances?.tUSDC);
+  const balOut = big(tokenOut === "tGEN" ? balances?.tGEN : balances?.tUSDC);
   const bestOut = big(quote?.bestOut);
   const bestPool = quote?.bestPool ?? "0";
   const bestLabel = bestPool === "1" ? "Pool #1" : bestPool === "2" ? "Pool #2" : "";
 
-  // direct swap: one atomic call with a 1% min_out floor derived from the quote
+  const flip = () => {
+    setDir((d) => (d === "GEN_USDC" ? "USDC_GEN" : "GEN_USDC"));
+    setAmountIn("");
+    setQuote(null);
+    setStatus({ msg: "", kind: "" });
+  };
+
+  // typed swap: one atomic call with a 1% min_out floor derived from the quote
   const doSwap = async () => {
     if (!address || raw <= 0n || bestOut <= 0n) return;
     setBusy(true);
@@ -110,11 +133,11 @@ export default function SwapCard() {
       setStatus({ msg: "Swapping…", kind: "" });
       const tx = await client.writeContract({
         address: DEX, functionName: "swap",
-        args: ["tGEN", "tUSDC", raw, minOut], value: 0n,
+        args: [tokenIn, tokenOut, raw, minOut], value: 0n,
       });
       await client.waitForTransactionReceipt({ hash: tx, status: TransactionStatus.ACCEPTED });
 
-      setStatus({ msg: `Swapped for ${fmt(bestOut)} tUSDC via ${bestLabel}`, kind: "ok" });
+      setStatus({ msg: `Swapped for ${fmt(bestOut)} ${tokenOut} via ${bestLabel}`, kind: "ok" });
       setAmountIn("");
       setQuote(null);
       await refresh(true);
@@ -129,7 +152,8 @@ export default function SwapCard() {
   // natural language: parse AND swap atomically, in one caller-bound tx
   const doIntent = async () => {
     const text = intentText.trim();
-    if (!address || !text) return;
+    if (!text) return;
+    if (!address) { setStatus({ msg: "Connect a wallet first, then say what you want to swap.", kind: "err" }); return; }
     setParsing(true);
     setParsed(null);
     setStatus({ msg: "Validators are reading and executing your request…", kind: "" });
@@ -158,8 +182,7 @@ export default function SwapCard() {
       setTimeout(() => { refresh(true); }, 4000);
     } catch (e) {
       const m = e instanceof Error ? e.message : String(e);
-      const nice = /not a swap/i.test(m) ? "That wasn't understood as a swap." : `Failed: ${m.slice(0, 100)}`;
-      setStatus({ msg: nice, kind: "err" });
+      setStatus({ msg: intentError(m), kind: "err" });
     }
     setParsing(false);
   };
@@ -190,41 +213,50 @@ export default function SwapCard() {
   const insufficient = hasAmount && raw > balIn;
   const canSwap = isConnected && hasAmount && bestOut > 0n && !insufficient && !busy && !quoting;
 
+  const inIco = ICO[tokenIn];
+  const outIco = ICO[tokenOut];
+
   return (
     <>
-      {isConnected && (
-        <div className="intent">
-          <div className="intent-head">
-            <span className="intent-title">Say it in plain English</span>
-            <span className="intent-tag">parsed + swapped on-chain</span>
-          </div>
-          <div className="intent-row">
-            <input
-              className="intent-input"
-              placeholder="swap 20 tGEN for USDC"
-              value={intentText}
-              onChange={(e) => setIntentText(e.target.value)}
-              onKeyDown={(e) => { if (e.key === "Enter" && !parsing) doIntent(); }}
-              disabled={parsing}
-            />
-            <button className="intent-btn" onClick={doIntent} disabled={parsing || !intentText.trim()}>
-              {parsing ? "Working…" : "Swap"}
-            </button>
-          </div>
-          {parsed && (
-            <div className="intent-out">
-              <span className="intent-chip">{parsed.token_in}</span>
-              <span className="intent-arrow">→</span>
-              <span className="intent-chip">{parsed.token_out}</span>
-              <span className="intent-amt">{parsed.amount}</span>
-            </div>
-          )}
-          <p className="intent-note">
-            An LLM extracts the intent and the swap executes in the SAME transaction, bound to you —
-            every validator independently judges the parse before it is accepted.
-          </p>
+      {/* Natural-language panel — always visible, even when disconnected, so the
+          AI-native entry point is the first thing a visitor sees. */}
+      <div className="intent">
+        <div className="intent-head">
+          <span className="intent-title">Say it in plain English</span>
+          <span className="intent-tag">parsed + swapped on-chain</span>
         </div>
-      )}
+        <div className="intent-row">
+          <input
+            className="intent-input"
+            placeholder='e.g. "swap 20 tGEN for USDC" or "sell 5.5 USDC into GEN"'
+            value={intentText}
+            onChange={(e) => setIntentText(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter" && !parsing) doIntent(); }}
+            disabled={parsing}
+          />
+          <button
+            className="intent-btn"
+            onClick={doIntent}
+            disabled={parsing || !intentText.trim()}
+            title={!isConnected ? "Connect a wallet to execute" : "Parse and swap in one transaction"}
+          >
+            {parsing ? "Working…" : isConnected ? "Swap" : "Connect to swap"}
+          </button>
+        </div>
+        {parsed && (
+          <div className="intent-out">
+            <span className="intent-chip">{parsed.token_in}</span>
+            <span className="intent-arrow">→</span>
+            <span className="intent-chip">{parsed.token_out}</span>
+            <span className="intent-amt">{parsed.amount}</span>
+          </div>
+        )}
+        <p className="intent-note">
+          A non-deterministic LLM call in the contract turns your sentence into a structured intent,
+          every validator independently judges that parse, and only on consensus does the swap settle —
+          all in the SAME transaction, bound to you. Ambiguous or non-swap text is rejected with no state change.
+        </p>
+      </div>
 
       <div className="card">
         <div className="card-head">
@@ -235,7 +267,7 @@ export default function SwapCard() {
         <div className="field">
           <div className="field-top">
             <span>You pay</span>
-            <span>Balance: {fmt(balIn, 2)} tGEN</span>
+            <span>Balance: {fmt(balIn, 2)} {tokenIn}</span>
           </div>
           <div className="field-row">
             <input
@@ -245,28 +277,32 @@ export default function SwapCard() {
               value={amountIn}
               onChange={(e) => setAmountIn(e.target.value.replace(/[^0-9.]/g, ""))}
             />
-            <span className="token-pill"><span className="token-ico ico-gen">G</span>tGEN</span>
+            <span className="token-pill">
+              <span className={`token-ico ${inIco.cls}`}>{inIco.glyph}</span>{tokenIn}
+            </span>
           </div>
         </div>
 
         <div className="arrow-wrap">
-          <div className="arrow">
+          <button className="arrow" onClick={flip} title="Flip direction" aria-label="Flip swap direction">
             <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
               <path d="M8 3v10m0 0l-3.5-3.5M8 13l3.5-3.5" stroke="#8b5cf6" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
-          </div>
+          </button>
         </div>
 
         <div className="field">
           <div className="field-top">
             <span>You receive</span>
-            <span>Balance: {fmt(balOut, 2)} tUSDC</span>
+            <span>Balance: {fmt(balOut, 2)} {tokenOut}</span>
           </div>
           <div className="field-row">
             <div className={`amount-out ${quoting ? "loading" : bestOut > 0n ? "" : "empty"}`}>
               {quoting ? "asking the aggregator…" : bestOut > 0n ? fmt(bestOut) : "0"}
             </div>
-            <span className="token-pill"><span className="token-ico ico-usdc">$</span>tUSDC</span>
+            <span className="token-pill">
+              <span className={`token-ico ${outIco.cls}`}>{outIco.glyph}</span>{tokenOut}
+            </span>
           </div>
         </div>
 
@@ -300,15 +336,15 @@ export default function SwapCard() {
         )}
 
         {!isConnected ? (
-          <div className="connect-hint">Connect a wallet to swap</div>
+          <div className="connect-hint">Connect a wallet to swap — then claim test tokens from the faucet below</div>
         ) : (
           <button className="btn" disabled={!canSwap} onClick={doSwap}>
             {busy ? status.msg || "Working…"
-              : insufficient ? "Insufficient tGEN"
+              : insufficient ? `Insufficient ${tokenIn} — claim more below`
               : !hasAmount ? "Enter an amount"
               : quoting ? "Getting the best route…"
               : bestOut <= 0n ? "No route available"
-              : "Swap"}
+              : `Swap ${tokenIn} → ${tokenOut}`}
           </button>
         )}
       </div>
@@ -331,4 +367,24 @@ export default function SwapCard() {
       {status.msg && !busy && !parsing && <div className={`status ${status.kind}`}>{status.msg}</div>}
     </>
   );
+}
+
+// Turn raw contract/RPC errors into a short, human message. The contract raises
+// its own reasons ("not a swap", "ambiguous amount", "missing amount…", etc.)
+// via UserError, so we surface those verbatim when we can find them.
+function intentError(m: string): string {
+  const known = [
+    "not a swap", "ambiguous amount", "missing amount or token_out",
+    "malformed intent", "unknown token in intent", "amount must be > 0",
+    "insufficient balance", "slippage",
+  ];
+  const hit = known.find((k) => new RegExp(k, "i").test(m));
+  if (hit) {
+    if (/not a swap|malformed intent/i.test(hit)) return "That wasn't understood as a swap. Try e.g. \"swap 20 tGEN for USDC\".";
+    if (/ambiguous|missing amount/i.test(hit)) return "The request was ambiguous — say exactly how much and which tokens.";
+    if (/insufficient balance/i.test(hit)) return "Not enough balance — claim test tokens from the faucet.";
+    if (/slippage/i.test(hit)) return "Price moved past the 1% slippage limit. Try again.";
+    return hit;
+  }
+  return `Failed: ${m.slice(0, 100)}`;
 }

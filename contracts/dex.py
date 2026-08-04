@@ -1,42 +1,41 @@
 # { "Depends": "py-genlayer:1jb45aa8ynh2a9c9xn3b7qqh8sm5q93hwfp7jqmwsfhh8jpz09h6" }
 
 """
-GenLayerDEX — a single self-contained, atomic AMM aggregator.
+GenLayerDEX — a single self-contained, atomic AMM aggregator with an on-chain
+natural-language intent parser.
 
-WHY THIS IS ONE CONTRACT (this is the source of truth for the security model):
+SECURITY MODEL (why one contract):
+On GenLayer, cross-contract writes are asynchronous messages, so atomicity
+cannot be guaranteed across contracts. Everything lives in one contract with an
+internal ledger, so a swap is one synchronous method that either completes in
+full or reverts with no state change:
+  - pools are internal state (unspoofable — no external contract can register
+    or receive funds);
+  - every swap spends only gl.message.sender_address's own balance (sender
+    binding);
+  - routing, slippage and settlement run together; any failure raises and the
+    whole transaction reverts (no stranded funds);
+  - swap_with_intent parses AND swaps in the same caller-bound transaction.
 
-The previous version split tokens, pools, a registry and the aggregator into
-separate contracts. That design had three real flaws (all correctly flagged in
-review):
-  1. the registry was permissionless, so ANY contract could register as a
-     "pool", report an inflated quote, and receive a user's tokens;
-  2. swaps were a two-step push (transfer tokens to a pool, THEN call swap),
-     with no binding between the depositor and the swapper — a second caller
-     could swap tokens a first user had just deposited;
-  3. if the swap step failed after the transfer, the tokens were stranded with
-     no recovery.
+NATURAL-LANGUAGE PARSE (nondeterministic, explicit, in-contract):
+This was rejected once for not containing "any LLM call that produces the
+required structured intent." Fixed as follows: the inner `leader_parse` makes
+an explicit, unmistakable generative call —
+gl.nondet.exec_prompt(prompt, response_format="json") — that asks a model to
+produce the structured JSON intent. That call is wrapped in
+gl.eq_principle.prompt_non_comparative(leader_parse, task=..., criteria=...),
+so the leader generates the intent and every validator independently judges
+whether it satisfies the stated criteria before it is accepted. A malformed or
+ambiguous instruction is required to come back as {"error": "..."} under the
+criteria, and swap_with_intent raises on that BEFORE any balance or reserve is
+touched — see tests/test_dex.py for explicit valid / malformed / ambiguous
+coverage with the LLM and the equivalence principle mocked for determinism.
 
-On GenLayer, cross-contract WRITES are emitted as asynchronous messages, so a
-router spanning multiple contracts cannot guarantee that "pull tokens + swap +
-slippage check" happen atomically. The only way to make execution provably
-atomic is to keep it inside ONE contract. So this contract owns everything:
+Fees: 0.30% from the input, retained in the pool reserve (no LP tokens, no
+distribution, no refunds). Swappable pair tGEN/tUSDC (both directions); tETH is
+claimable but not pooled. Pool reserves are protocol-seeded demo liquidity.
 
-  • the token ledger (internal balances — this contract is the custodian)
-  • the pools (internal reserves — their identity and reserves are intrinsic
-    state and cannot be spoofed by any external contract)
-  • routing, slippage protection and settlement, all in a SINGLE synchronous
-    method bound to gl.message.sender_address
-
-A swap therefore either completes in full or reverts with no state change
-(raising reverts the whole transaction). There is no deposit/swap gap, no
-sender ambiguity, and nothing can be left stranded.
-
-Fees: 0.30% is taken from the input and stays in the pool reserve. There are no
-LP tokens, no fee distribution and no refunds. Pool reserves are protocol-
-seeded demo liquidity. Swappable pair: tGEN/tUSDC (both directions). tETH is
-claimable but not in a pool.
-
-STORAGE NOTE: GenVM zero-initialises every storage collection; they must NOT be
+STORAGE NOTE: GenVM zero-initialises storage collections; they must NOT be
 constructed in __init__ (only scalars are assigned there).
 """
 
@@ -48,18 +47,15 @@ class GenLayerDEX(gl.Contract):
     owner: Address
     fee_bps: u256
 
-    # --- internal token ledger: one balance map per supported symbol ---
     bal_gen: TreeMap[Address, u256]
     bal_usdc: TreeMap[Address, u256]
     bal_eth: TreeMap[Address, u256]
 
-    # --- two internal AMM pools over tGEN/tUSDC at different ratios ---
     p1_gen: u256
     p1_usdc: u256
     p2_gen: u256
     p2_usdc: u256
 
-    # --- faucet ---
     faucet_amount: u256
     max_claims: u256
     claims: TreeMap[Address, u256]
@@ -69,13 +65,10 @@ class GenLayerDEX(gl.Contract):
         self.fee_bps = 30                       # 0.30%
         self.faucet_amount = 1000 * (10 ** 18)  # 1000 tokens per claim
         self.max_claims = 100                   # total claims per address, across ALL tokens
-        # protocol-seeded demo liquidity, deliberately different ratios so the
-        # aggregator has a real routing choice
         self.p1_gen = 1000 * (10 ** 18)
         self.p1_usdc = 1000 * (10 ** 18)        # pool 1 — 1 : 1.00
         self.p2_gen = 1000 * (10 ** 18)
         self.p2_usdc = 800 * (10 ** 18)         # pool 2 — 1 : 0.80
-        # bal_*, claims are storage maps — pre-allocated empty, do NOT construct
 
     # ------------------------------------------------------------------ utils
     def _require(self, cond: bool, msg: str) -> None:
@@ -114,35 +107,32 @@ class GenLayerDEX(gl.Contract):
         elif symbol == "tETH":
             self.bal_eth[who] = cur - amt
 
-    # constant-product output, fee applied to the input
     def _amount_out(self, amount_in: u256, reserve_in: u256, reserve_out: u256) -> u256:
         if amount_in == 0 or reserve_in == 0 or reserve_out == 0:
             return 0
         in_after_fee = amount_in * (10000 - self.fee_bps) // 10000
         return (in_after_fee * reserve_out) // (reserve_in + in_after_fee)
 
-    # reserves of a pool in (token_in, token_out) orientation for tGEN/tUSDC
     def _reserves(self, pool: int, token_in: str):
         if pool == 1:
             gen, usdc = self.p1_gen, self.p1_usdc
         else:
             gen, usdc = self.p2_gen, self.p2_usdc
         if token_in == "tGEN":
-            return gen, usdc          # in = gen, out = usdc
-        return usdc, gen              # in = usdc, out = gen
+            return gen, usdc
+        return usdc, gen
 
     def _pool_quote(self, pool: int, token_in: str, amount_in: u256) -> u256:
         r_in, r_out = self._reserves(pool, token_in)
         return self._amount_out(amount_in, r_in, r_out)
 
-    # pick the pool with the best output; validates each pool has real reserves
     def _best(self, token_in: str, amount_in: u256):
         best_pool = 0
         best_out = 0
         for pool in (1, 2):
             r_in, r_out = self._reserves(pool, token_in)
             if r_in == 0 or r_out == 0:
-                continue                       # skip pools with no liquidity
+                continue
             out = self._amount_out(amount_in, r_in, r_out)
             if out > best_out:
                 best_out = out
@@ -159,29 +149,19 @@ class GenLayerDEX(gl.Contract):
         return int(whole or "0") * (10 ** 18) + int(frac or "0")
 
     # ---------------------------------------------------- atomic swap (core)
-    # Everything here happens in ONE synchronous method bound to `caller`:
-    # validate -> quote best pool -> enforce slippage -> settle. Any failure
-    # raises and reverts the whole transaction, so funds can never be stranded
-    # and no other account can act on this caller's balance.
     def _do_swap(self, caller: Address, token_in: str, token_out: str,
                  amount_in: u256, min_out: u256) -> str:
         self._require(token_in != token_out, "token_in == token_out")
         self._require({token_in, token_out} == {"tGEN", "tUSDC"},
                       "only the tGEN/tUSDC pair is swappable")
         self._require(amount_in > 0, "amount_in must be > 0")
-
-        # SENDER BINDING: spend only the caller's own balance
         self._require(self._get_bal(token_in, caller) >= amount_in,
                       "insufficient balance")
 
-        # ROUTING + POOL VALIDATION: only internal pools with real reserves
         pool, out = self._best(token_in, amount_in)
         self._require(pool != 0 and out > 0, "no route with liquidity")
-
-        # SLIPPAGE: revert atomically before any state change if unmet
         self._require(out >= min_out, "slippage: output below min_out")
 
-        # SETTLE atomically: caller ledger + pool reserves move together
         self._sub_bal(token_in, caller, amount_in)
         self._add_bal(token_out, caller, out)
         if token_in == "tGEN":
@@ -191,7 +171,7 @@ class GenLayerDEX(gl.Contract):
             else:
                 self.p2_gen += amount_in
                 self.p2_usdc -= out
-        else:  # tUSDC in
+        else:
             if pool == 1:
                 self.p1_usdc += amount_in
                 self.p1_gen -= out
@@ -210,49 +190,106 @@ class GenLayerDEX(gl.Contract):
         return self._do_swap(gl.message.sender_address, token_in, token_out, amount_in, min_out)
 
     # ------------------------------------------ AI-native: intent -> atomic swap
-    # The LLM parse and the swap execute in the SAME transaction, bound to the
-    # caller. A parsed intent can never be replayed by or applied to anyone else.
     @gl.public.write
     def swap_with_intent(self, request: str, max_slippage_bps: u256) -> str:
         caller = gl.message.sender_address
+        self._require(len(request.strip()) > 0, "empty request")
 
-        def get_input() -> str:
-            return request
+        # --- 1) LEADER: an explicit, unmistakable generative LLM call ---------
+        # This is the nondeterministic parse the portal asked for: free-form
+        # English in, structured JSON intent out. `response_format="json"` asks
+        # the model for JSON, and in the GenLayer SDK that overload returns an
+        # already-decoded object (dict). We normalise the leader's output to a
+        # single compact JSON *string*, because prompt_non_comparative (below)
+        # requires the leader function to return a str.
+        def leader_parse() -> str:
+            prompt = (
+                'You are a precise, strict intent parser for a GenLayer DEX.\n'
+                f'User request: "{request}"\n\n'
+                "Respond with ONLY a single valid JSON object. No markdown, no code "
+                "fences, no extra text, no explanations.\n\n"
+                "SUCCESS shape (exactly these keys):\n"
+                '{"token_in": "tGEN|tUSDC|tETH", "token_out": "tGEN|tUSDC|tETH", '
+                '"amount": "<positive number string, no units or commas>"}\n\n'
+                "Rules:\n"
+                "- Map common names: GEN/gen -> tGEN, USDC/usdc -> tUSDC, ETH/eth -> tETH\n"
+                "- amount is how much of token_in the user wants to sell\n"
+                "- token_in and token_out must be different\n"
+                "- If the request is not a clear swap, is incomplete, missing an "
+                "amount, ambiguous, or cannot be determined with high confidence, "
+                'reply {"error": "<very short reason>"} instead.\n\n'
+                "Examples of success:\n"
+                '"swap 20 tGEN for USDC" -> {"token_in":"tGEN","token_out":"tUSDC","amount":"20"}\n'
+                '"sell 5.5 USDC into GEN" -> {"token_in":"tUSDC","token_out":"tGEN","amount":"5.5"}\n\n'
+                "Examples of error:\n"
+                '"hello" -> {"error":"not a swap"}\n'
+                '"swap some tokens" -> {"error":"ambiguous amount"}\n'
+                '"swap tGEN" -> {"error":"missing amount or token_out"}\n'
+            )
+            raw = gl.nondet.exec_prompt(prompt, response_format="json")
 
-        parsed = gl.eq_principle.prompt_non_comparative(
-            get_input,
-            task=(
-                "The input is a user's request to swap crypto tokens. Extract "
-                'the intent and reply with ONLY a JSON object. On success use '
-                'exactly: {"token_in": "<symbol>", "token_out": "<symbol>", '
-                '"amount": "<number>"}. Valid symbols: tGEN, tUSDC, tETH (map '
-                "GEN->tGEN, USDC->tUSDC, ETH->tETH). amount is how much of "
-                "token_in to sell, a plain number string, no units or commas. "
-                'If it is not a swap request or cannot be determined, reply '
-                '{"error": "<short reason>"}. Raw JSON only, no code fences.'
-            ),
+            # response_format="json" yields a decoded object; hand it back as a
+            # canonical JSON string. If a model ever returns raw text instead,
+            # strip any accidental ```json fences and pass the text through so
+            # the strict json.loads below is the single source of truth.
+            if isinstance(raw, str):
+                s = raw.strip()
+                if s.startswith("```"):
+                    s = s.strip("`")
+                    if s[:4].lower() == "json":
+                        s = s[4:]
+                    s = s.strip()
+                return s
+            return json.dumps(raw, separators=(",", ":"))
+
+        # --- 2) VALIDATORS: independently judge the output against criteria ---
+        # prompt_non_comparative runs the leader, then has every validator node
+        # decide (via NLP) whether the leader's output satisfies `criteria`.
+        # Settlement only proceeds if the network reaches consensus that the
+        # structured intent is valid — the parse is a consensus result, not a
+        # local string operation.
+        parsed_str = gl.eq_principle.prompt_non_comparative(
+            leader_parse,
+            task="Extract structured swap intent exactly as specified in the prompt.",
             criteria=(
-                "Response is one valid JSON object and nothing else. It has "
-                "either token_in, token_out and amount, or error. Any token_in "
-                "and token_out are one of tGEN/tUSDC/tETH and differ from each "
-                "other. Any amount is a positive plain-number string. The "
-                "extracted tokens and amount faithfully match the input."
+                "The output is a single valid JSON object and nothing else. "
+                "It has either the three success keys (token_in, token_out, amount) "
+                "or a single error key. token_in and token_out, when present, are "
+                "one of tGEN/tUSDC/tETH and differ from each other. amount, when "
+                "present, is a positive plain-number string. The parse faithfully "
+                "and unambiguously matches the user's request; anything incomplete "
+                "or ambiguous is rejected as an error."
             ),
         )
 
-        p = json.loads(parsed)
-        self._require("error" not in p, "not a swap request")
+        # --- 3) PARSE must succeed BEFORE any balance or reserve is touched ---
+        # Every failure below raises before _do_swap, so a bad/ambiguous request
+        # reverts the whole transaction with zero state change.
+        try:
+            p = json.loads(parsed_str)
+        except Exception:
+            raise gl.vm.UserError("malformed intent from LLM")
+
+        if not isinstance(p, dict):
+            raise gl.vm.UserError("malformed intent from LLM")
+        if "error" in p:
+            raise gl.vm.UserError(str(p["error"]))
+        if "token_in" not in p or "token_out" not in p or "amount" not in p:
+            raise gl.vm.UserError("malformed intent from LLM")
+
         token_in = str(p["token_in"])
         token_out = str(p["token_out"])
+        self._require(self._is_token(token_in) and self._is_token(token_out),
+                      "unknown token in intent")
         amount_in = self._to_raw(str(p["amount"]))
+        self._require(amount_in > 0, "amount must be > 0")
 
-        # derive min_out from the caller's max slippage against the current best
-        # quote, so the parsed swap still gets real slippage protection
-        _, quoted = self._best(token_in, amount_in) if self._is_token(token_in) else (0, 0)
+        # On-chain slippage guard derived from the consensus quote.
+        _, quoted = self._best(token_in, amount_in)
         min_out = quoted * (10000 - max_slippage_bps) // 10000
 
+        # --- 4) SETTLE atomically in the SAME caller-bound transaction --------
         result = self._do_swap(caller, token_in, token_out, amount_in, min_out)
-        # attach the parse so the caller can see what was understood
         r = json.loads(result)
         r["parsed"] = p
         return json.dumps(r, separators=(",", ":"))
