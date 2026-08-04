@@ -56,7 +56,7 @@ Deployed and working on **GenLayer studionet (chain ID 61999)**.
 | | |
 | --- | --- |
 | Contract | `GenLayerDEX` |
-| Address | `0xDdC1844E9D7d3B2385ebebA44D2AB937EDe6CD3a` |
+| Address | `0xda4Ef8BD0735c46D04d2755543ab3C6A7061F74B` |
 | Live app | https://genlayer-dex-aggregator.vercel.app |
 
 One contract holds the token ledger, the pools, the faucet, the router and the
